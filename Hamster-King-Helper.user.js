@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hamster King Helper Universal
 // @namespace    hamster-king-helper-universal
-// @version      2026.12.06.1
+// @version      2026.12.06.2
 // @description  Слухи, пазл, купоны, красные/зелёные клетки, Enter, Esc и автораскопки
 // @match        https://app.hamsterking.games/*
 // @run-at       document-idle
@@ -23,14 +23,15 @@
   const HOST = 'hk-unified-helper';
   if (document.getElementById(HOST)) return;
 
-  const CITIES = [
-    'Москва', 'Санкт-Петербург', 'Минск',
-    'Дубай', 'Токио', 'Лагос',
-    'Берлин', 'Лондон', 'Париж',
-    'Сингапур', 'Нью-Йорк', 'Лос-Анджелес',
-    'Бостон', 'Вашингтон', 'Рио-де-Жанейро',
-    'Сидней', 'Окленд'
-  ];
+  const CITY_NAMES = {
+    moscow: 'Москва', saint_petersburg: 'Санкт-Петербург', minsk: 'Минск',
+    dubai: 'Дубай', tokyo: 'Токио', lagos: 'Лагос',
+    berlin: 'Берлин', london: 'Лондон', paris: 'Париж',
+    singapore: 'Сингапур', new_york: 'Нью-Йорк', los_angeles: 'Лос-Анджелес',
+    boston: 'Бостон', washington: 'Вашингтон', rio_de_janeiro: 'Рио-де-Жанейро',
+    sydney: 'Сидней', auckland: 'Окленд'
+  };
+  const CITIES = Object.values(CITY_NAMES);
 
   const RUMOR_URL =
     'https://crypto-witch.ru/daily-combo/hamster-king-daily-combo';
@@ -355,6 +356,7 @@
   <div id="quickActions" class="quick-actions hidden" role="group" aria-label="Быстрые действия">
     <label class="auto-ack-toggle"><input type="checkbox" data-setting="autoAck"><span>Авто «Понятно»</span></label>
     <label class="auto-ack-toggle"><input type="checkbox" data-setting="autoInventoryCases"><span>📦 Автооткрытие</span></label>
+    <label class="auto-ack-toggle" title="Расходует игровые ресурсы"><input type="checkbox" data-setting="autoRumors"><span>🗺️ Авто слухи</span></label>
     <div id="quickCouponsBlock" class="quick-coupons">
       <div class="coupon-bar"><span title="Коды из публикаций Telegram за последние 48 часов">🎟️ Купоны Telegram</span>
         <button id="quickCouponRefresh" class="coupon-refresh" title="Обновить купоны" aria-label="Обновить купоны">↻</button>
@@ -386,6 +388,7 @@
       <label class="setting-row"><input type="checkbox" data-setting="diagnostics"> Диагностика и служебные кнопки</label>
       <div class="settings-title" style="margin-top:12px">⚡ Автоматизация</div>
       <label class="setting-row"><input type="checkbox" data-setting="autoGifts"> Автоматически собирать бесплатные подарки</label>
+      <label class="setting-row"><input type="checkbox" data-setting="autoRumors"> 🗺️ Авто слухи (расходует игровые ресурсы)</label>
       <label class="setting-row"><input type="checkbox" data-setting="autoPuzzleAction"> 🧩 Пазл: нажимать кнопки действий в карточках (расходует ресурсы)</label>
       <label class="setting-row"><input type="checkbox" data-setting="autoDigSite"> ⛏️ Автонажатие в окне «Место раскопок» (расходует ресурсы)</label>
       <button id="autoAckReport" class="btn" type="button">🗨 Отчёт закрытия окон</button>
@@ -428,6 +431,7 @@
       <span id="inventoryAutoStatus" class="auto-ack-state" role="status" aria-live="polite">Нажми на сундук</span>
     </div>
     <div id="status" class="dash-status good hidden">Запуск...</div>
+    <div id="rumorAutoStatus" class="dash-status hidden" role="status" aria-live="polite"></div>
     <label id="section-city" class="dash-city" style="display:block">
       🏙️ Город (резервный выбор)
       <select id="city"><option value="">Автоматически</option></select>
@@ -559,6 +563,7 @@
     showRumors: true,
     showRumorStatus: false,
     autoGifts: false,
+    autoRumors: false,
     autoAck: true,
     autoPuzzleAction: true,
     autoDigSite: true,
@@ -599,6 +604,7 @@
     root.querySelectorAll('[data-setting]').forEach(input => {
       input.checked = uiSettings[input.dataset.setting];
     });
+    $('rumorAutoStatus').classList.toggle('hidden', !uiSettings.autoRumors);
     positionQuickActions();
   }
 
@@ -620,6 +626,10 @@
       }
       if (input.dataset.setting === 'autoInventoryCases')
         inventoryAutoStop(uiSettings.autoInventoryCases?'Нажми на сундук':'Выключено');
+      if (input.dataset.setting === 'autoRumors') {
+        rumorAutoRun = null;
+        rumorAutoStatus('Ожидаю карту слухов');
+      }
       if (input.dataset.setting === 'autoPuzzleAction' && !uiSettings.autoPuzzleAction) {
         puzzleAckStop();
       }
@@ -3203,6 +3213,212 @@
   },true);
   setInterval(inventoryAutoTick,450);
 
+  // ===== АВТОСБОР СЛУХОВ =====
+
+  let rumorAutoRun = null;
+  let rumorAutoAttemptDay = '';
+  const rumorAutoAttempts = new Set();
+
+  function rumorAutoStatus(message) {
+    const node = $('rumorAutoStatus');
+    if (node.textContent !== message) node.textContent = message;
+  }
+
+  function rumorMapContext(canvas) {
+    const mapNode = document.getElementById('areas-map');
+    if (!canvas || !mapNode?.contains(canvas)) return null;
+
+    const key = Object.keys(mapNode).find(key => key.startsWith('__reactFiber$'));
+    for (let fiber = mapNode[key], depth = 0; fiber && depth < 24; fiber = fiber.return, depth++) {
+      const { areas, selection, onSelect } = fiber.memoizedProps || {};
+      if (areas?.type !== 'FeatureCollection' || selection?.mode !== 'areas' ||
+          typeof onSelect !== 'function') continue;
+
+      // The rumor drawer is in the city controls, next to the map component.
+      const controls = fiber.sibling;
+      const queue = controls ? [controls] : [];
+      for (let i = 0; i < queue.length && i < 180; i++) {
+        const node = queue[i];
+        const { cityName, state } = node.memoizedProps || {};
+        const name = typeof cityName === 'string' &&
+          CITY_NAMES[cityName.replace(/^city_name_/, '')];
+        if (CITIES.includes(name) && typeof state?.search === 'function')
+          return { name, state, features: areas.features };
+        if (node.child) queue.push(node.child);
+        if (node !== controls && node.sibling) queue.push(node.sibling);
+      }
+    }
+    return null;
+  }
+
+  function rumorAutoTarget(features, point) {
+    return features.find(({ properties: p }) =>
+      p?.coords === `${point.x} : ${point.y}` || (p?.x === point.y && p?.y === point.x));
+  }
+
+  function rumorAutoOpenCell(map, canvas, feature) {
+    const ring = feature.geometry?.type === 'Polygon' && feature.geometry.coordinates[0];
+    if (!ring?.length) return 'Клетка недоступна на карте';
+    const lngs = ring.map(point => point[0]);
+    const lats = ring.map(point => point[1]);
+    const center = [(Math.min(...lngs) + Math.max(...lngs)) / 2,
+      (Math.min(...lats) + Math.max(...lats)) / 2];
+    if (!center.every(Number.isFinite)) return 'Клетка недоступна на карте';
+    if (map.isMoving()) return 'Ожидаю остановку карты';
+
+    const point = map.project(center);
+    if (point.x < 16 || point.y < 16 ||
+        point.x > canvas.clientWidth - 16 || point.y > canvas.clientHeight - 16) {
+      map.jumpTo({ center });
+      return 'Перехожу к клетке';
+    }
+    const bounds = canvas.getBoundingClientRect();
+    const clientX = bounds.left + point.x * bounds.width / canvas.clientWidth;
+    const clientY = bounds.top + point.y * bounds.height / canvas.clientHeight;
+    if (document.elementFromPoint(clientX, clientY) !== canvas)
+      return 'Ожидаю свободную карту';
+
+    const hits = map.queryRenderedFeatures(point, { layers: ['areas-layer'] });
+    const hit = hits[0]?.properties;
+    if (!hit || hit.id !== feature.properties.id || Object.hasOwn(hit, 'rumorId'))
+      return 'Ожидаю данные клетки на карте';
+
+    for (const type of ['mousedown', 'mouseup', 'click']) {
+      canvas.dispatchEvent(new MouseEvent(type, {
+        bubbles: true, cancelable: true, clientX, clientY,
+        button: 0, buttons: type === 'mousedown' ? 1 : 0
+      }));
+    }
+    return '';
+  }
+
+  function rumorAutoHit(node) {
+    if (!puzzleAckVisible(node)) return false;
+    const rect = node.getBoundingClientRect();
+    return node.contains(document.elementFromPoint(
+      rect.left + rect.width / 2, rect.top + rect.height / 2));
+  }
+
+  function rumorAutoTick(map, context) {
+    if (!uiSettings.autoRumors || document.visibilityState !== 'visible') return;
+    const canvas = map?.getCanvas?.();
+    if (!canvas || !map.getLayer('areas-layer')) {
+      if (!document.getElementById('areas-map')) rumorAutoRun = null;
+      rumorAutoStatus('Ожидаю карту слухов');
+      return;
+    }
+
+    const run = rumorAutoRun;
+    if (run?.map === map && run.sentAt) {
+      const reward = document.querySelector('.map-page__rumor-congrats .congrats-modal__window');
+      if (run.state.reward && !run.closedReward && rumorAutoHit(reward)) {
+        run.closedReward = true;
+        reward.click();
+      }
+      if (run.state.reward) return;
+      const elapsed = Date.now() - run.sentAt;
+      if (run.state.areaInProgress && elapsed < 30000) return;
+      if (run.state.isSearched) {
+        run.point = null;
+        run.sentAt = 0;
+        run.closedReward = false;
+        run.openedAt = 0;
+        return;
+      }
+      if (elapsed < 12000) return;
+      run.sentAt = 0;
+      run.stopped = 'Игра не подтвердила сбор. Проверь клетку вручную';
+    }
+
+    if (!context) {
+      rumorAutoStatus('Ожидаю данные города');
+      return;
+    }
+    const day = rumorDayKey();
+    const points = rumors.get(context.name) || [];
+    if (rumorLock?.day !== day || !points.length) {
+      rumorAutoStatus('Ожидаю актуальные слухи для ' + context.name);
+      return;
+    }
+    if (rumorAutoAttemptDay !== day) {
+      rumorAutoAttemptDay = day;
+      rumorAutoAttempts.clear();
+    }
+
+    if (run?.map !== map || run.state !== context.state || run.city !== context.name || run.day !== day) {
+      rumorAutoRun = { map, state: context.state, city: context.name, day };
+    }
+    const current = rumorAutoRun;
+    if (current.stopped) {
+      rumorAutoStatus(current.stopped);
+      return;
+    }
+    if (city !== context.name) setCity(context.name, 'по карте слухов');
+
+    const cells = points.map(point => ({ point, feature: rumorAutoTarget(context.features, point) }));
+    const red = cells.filter(({ feature }) => feature && !Object.hasOwn(feature.properties, 'rumorId'));
+    const next = current.point
+      ? red.find(({ point }) => point.key === current.point.key)
+      : red.find(({ feature }) => !feature.properties.blocked || feature.properties.claimed);
+    if (current.point && !next) {
+      current.point = null;
+      current.openedAt = 0;
+      return;
+    }
+    if (!next) {
+      if (red.length) rumorAutoStatus('Оставшиеся клетки недоступны на карте');
+      else rumorAutoStatus(cells.every(({ feature }) => feature)
+        ? 'Слухи собраны' : 'Часть клеток отсутствует на карте');
+      return;
+    }
+
+    const { point, feature } = next;
+    const { state } = context;
+    const attempt = `${context.name}|${point.key}`;
+    if (rumorAutoAttempts.has(attempt)) {
+      rumorAutoStatus('Проверь результат сбора клетки ' + point.key);
+      return;
+    }
+    const drawer = document.querySelector('.rumors-drawer');
+    if (!current.point) {
+      if (state.opened || state.areaInProgress || state.reward ||
+          document.querySelector('.drawer, .congrats-modal, [aria-modal="true"]')) {
+        rumorAutoStatus('Ожидаю закрытие окна');
+        return;
+      }
+      const waiting = rumorAutoOpenCell(map, canvas, feature);
+      if (waiting) {
+        rumorAutoStatus(waiting);
+        return;
+      }
+      current.point = point;
+      current.openedAt = Date.now();
+      rumorAutoStatus('Открываю клетку ' + point.key);
+      return;
+    }
+    if (!state.opened || state.gameAreaId !== feature.properties.id || !drawer) {
+      if (Date.now() - current.openedAt > 6000)
+        current.stopped = 'Не удалось открыть клетку ' + point.key;
+      return;
+    }
+    if (state.isSearched || state.areaInProgress) return;
+    if (state.offer?.canBuy === false) {
+      current.stopped = 'Недостаточно ресурсов для сбора слухов';
+      return;
+    }
+    const collect = drawer.querySelector('button.rumors-drawer__search');
+    if (state.offer?.canBuy !== true || puzzleAckText(collect) !== 'собрать слухи' ||
+        !rumorAutoHit(collect)) {
+      if (Date.now() - current.openedAt > 6000)
+        current.stopped = 'Кнопка «Собрать слухи» недоступна';
+      return;
+    }
+    rumorAutoAttempts.add(attempt);
+    current.sentAt = Date.now();
+    rumorAutoStatus('Собираю слух в клетке ' + point.key);
+    collect.click();
+  }
+
   // ===== АВТОМАТИЧЕСКОЕ ОБНОВЛЕНИЕ =====
 
   let lastCouponDay = new Date().toDateString();
@@ -3211,6 +3427,8 @@
     const button = selectButton();
     const found = detectPreview();
     const map = readyMap();
+    const mapContext = !city || uiSettings.autoRumors
+      ? rumorMapContext(map?.getCanvas?.()) : null;
 
     if (button && found) {
       preview = found;
@@ -3221,8 +3439,11 @@
     }
 
     if (!city && !button && (map || (isIPhone && document.querySelector('#areas-map')))) {
-      const districtCity = detectDistrictCity();
-      if (districtCity) setCity(districtCity, 'по карточке округа');
+      if (mapContext) setCity(mapContext.name, 'по карте слухов');
+      else {
+        const districtCity = detectDistrictCity();
+        if (districtCity) setCity(districtCity, 'по карточке округа');
+      }
     }
 
     if ((map || isIPhone) && city) {
@@ -3230,6 +3451,12 @@
     }
 
     expireRumorLock();
+    try {
+      rumorAutoTick(map, mapContext);
+    } catch (error) {
+      if (rumorAutoRun) rumorAutoRun.stopped = 'Автосбор остановлен';
+      rumorAutoStatus('Автосбор остановлен: ' + error.message);
+    }
     if (!rumorLock && !loadingRumors &&
         Date.now() - rumorLastPoll > RUMOR_POLL_MS &&
         document.visibilityState === 'visible') loadRumors();
