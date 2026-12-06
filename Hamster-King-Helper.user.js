@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hamster King Helper Universal
 // @namespace    hamster-king-helper-universal
-// @version      2026.11.19.1
+// @version      2026.12.06.1
 // @description  Слухи, пазл, купоны, красные/зелёные клетки, Enter, Esc и автораскопки
 // @match        https://app.hamsterking.games/*
 // @run-at       document-idle
@@ -686,6 +686,20 @@
     return candidates[0]?.name || null;
   }
 
+  function detectDistrictCity() {
+    for (const header of document.querySelectorAll('.rumors-drawer__header-content')) {
+      if (!header.getClientRects().length) continue;
+
+      const match = clean(header.textContent).match(/^(.+?)\s*\[\d+\s*:\s*\d+\]$/);
+      if (!match) continue;
+
+      const name = CITIES.find(cityName => cityName.toLowerCase() === match[1].toLowerCase());
+      if (name) return name;
+    }
+
+    return null;
+  }
+
   function onSelect(event) {
     const button = selectButton();
 
@@ -854,8 +868,16 @@
   }
 
 
+  function rumorCellFilter(points) {
+    return ['any', ...points.map(({ x, y }) => [
+      'any',
+      ['==', ['get', 'coords'], `${x} : ${y}`],
+      ['all', ['==', ['get', 'x'], y], ['==', ['get', 'y'], x]]
+    ])];
+  }
+
   // ===== ПОДСВЕТКА СЛУХОВ: МОСТ ДЛЯ iPHONE / SAFARI =====
-  function iphonePageMapWorker(channel) {
+  function iphonePageMapWorker(channel, cellFilter) {
     'use strict';
     const layerId = 'hk-unified-rumors';
     let mapCache = null, oldSignature = '';
@@ -965,9 +987,7 @@
         if (map.getLayer(layerId)) map.removeLayer(layerId);
         map.addLayer({
           id:layerId,type:'fill',source:'areas-data',
-          filter:['any',...points.map(p => ['all',
-            ['==',['get','x'],p.y],['==',['get','y'],p.x]
-          ])],
+          filter:cellFilter(points),
           paint:{
             'fill-color':['case',['has','rumorId'],'#20d765','#ff3030'],
             'fill-opacity':0.72,'fill-outline-color':'#ffffff'
@@ -1039,7 +1059,8 @@
       const nonce = document.querySelector('script[nonce]')?.nonce;
       if (nonce) node.nonce = nonce;
       node.textContent = '(' + iphonePageMapWorker.toString() +
-        ')(' + JSON.stringify(iphoneChannel) + ');';
+        ')(' + JSON.stringify(iphoneChannel) + ', ' +
+        rumorCellFilter.toString() + ');';
       (document.head || document.documentElement).appendChild(node);
       node.remove();
     } catch (error) {
@@ -1147,17 +1168,6 @@
 
       removeLayers(map);
 
-      const coordinateFilter = p => [
-        'all',
-        ['==', ['get', 'x'], p.y],
-        ['==', ['get', 'y'], p.x]
-      ];
-
-      const filter = [
-        'any',
-        ...points.map(coordinateFilter)
-      ];
-
       const before = map.getLayer('areas-grid-layer')
         ? 'areas-grid-layer'
         : undefined;
@@ -1166,7 +1176,7 @@
         id: LAYER,
         type: 'fill',
         source: 'areas-data',
-        filter,
+        filter: rumorCellFilter(points),
         paint: {
           'fill-color': RUMOR_COLOR,
           'fill-opacity': 0.72,
@@ -3208,6 +3218,11 @@
 
     if (pending && !button) {
       setCity(pending, 'автоматически');
+    }
+
+    if (!city && !button && (map || (isIPhone && document.querySelector('#areas-map')))) {
+      const districtCity = detectDistrictCity();
+      if (districtCity) setCity(districtCity, 'по карточке округа');
     }
 
     if ((map || isIPhone) && city) {
