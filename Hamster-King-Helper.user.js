@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hamster King Helper Universal
 // @namespace    hamster-king-helper-universal
-// @version      2026.12.13.5
+// @version      2026.12.13.6
 // @description  Слухи, пазл, купоны, красные/зелёные клетки, Enter, Esc и автораскопки
 // @match        https://app.hamsterking.games/*
 // @run-at       document-idle
@@ -3496,19 +3496,28 @@
         ballStatus('Закрываю награду: нажатие '+p.ackAttempts+(ok?'':' (повтор)'));
         return;
       }
-      if(!screen||!screen.hasOpen){
+      // При остатке 0 игра заменяет «Открыть» на «Получить».
+      // Подтверждение расхода не должно зависеть от наличия кнопок открытия.
+      if(!screen){
+        p.clearSince=0;
         if(!p.waitLogged&&now-p.sentAt>2500){
           p.waitLogged=true;
-          ballTrace('waiting-result',{screen:Boolean(screen),hasOpen:Boolean(screen?.hasOpen)});
+          ballTrace('waiting-result',{screen:false});
         }
-        if(now-p.sentAt>7000)ballStatus('Ожидаю награду или возврат к шарам');
+        if(now-p.sentAt>7000)ballStatus('Ожидаю возврат к списку шаров');
         return;
       }
       if(!p.clearSince)p.clearSince=now;
       // После исчезновения обоих слоёв даём игре обновить DOM и остатки.
       if(now<a.readyAt||now-p.clearSince<700)return;
       const remaining=ballConfirmedRemaining(screen,p,a.plan);
-      if(remaining===null)return;
+      if(remaining===null){
+        if(!p.countWaitLogged){
+          p.countWaitLogged=true;
+          ballTrace('waiting-quantity',{key:p.item.key,hasOpen:screen.hasOpen,cards:screen.cards.map(c=>({key:c.key,count:c.count}))});
+        }
+        return;
+      }
       const decrease=p.before-remaining;
       if(decrease===0)return;
       if(decrease!==p.quantity){
@@ -3517,10 +3526,12 @@
       p.item.done+=decrease;
       a.opened+=decrease;
       ballTrace('confirmed',{key:p.item.key,quantity:decrease,remaining,opened:a.opened,ackAttempts:p.ackAttempts});
+      if(remaining===0)ballTrace('skip-empty',{key:p.item.key});
       a.pending=null;
       a.readyAt=now+700;
       a.deadline=now+18000;
-      ballStatus('Открыто '+a.opened+(a.limited?' · зелёных '+(a.plan.find(c=>c.key===a.greenKey)?.done||0)+'/500':''));
+      ballStatus(remaining===0?'Тип исчерпан — перехожу к следующему · открыто '+a.opened:
+        'Открыто '+a.opened+(a.limited?' · зелёных '+(a.plan.find(c=>c.key===a.greenKey)?.done||0)+'/500':''));
       return;
     }
     if(ballRewardLayer()){ballStop('Остановлено: обнаружена награда вне текущей партии');return;}
@@ -3540,9 +3551,10 @@
     if(screen.selected?.key!==item.key){
       if(a.selectKey===item.key)return;
       a.selectKey=item.key;a.selectAt=now;a.deadline=now+12000;
+      ballTrace('select-next',{from:screen.selected?.key||null,to:item.key,count:card.count});
       card.card.scrollIntoView({block:'nearest',inline:'center',behavior:'auto'});
       card.card.click();
-      ballStatus('Выбираю тип '+(a.index+1)+'/'+a.plan.length);
+      ballStatus('Выбираю тип '+(a.index+1)+'/'+a.plan.length+' · '+card.count+' шт.');
       return;
     }
     if(a.selectKey){
