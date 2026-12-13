@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hamster King Helper Universal
 // @namespace    hamster-king-helper-universal
-// @version      2026.12.13.1
+// @version      2026.12.13.2
 // @description  Слухи, пазл, купоны, красные/зелёные клетки, Enter, Esc и автораскопки
 // @match        https://app.hamsterking.games/*
 // @run-at       document-idle
@@ -430,6 +430,15 @@
         <span>📦 Автооткрытие</span>
       </label>
       <span id="inventoryAutoStatus" class="auto-ack-state" role="status" aria-live="polite">Нажми на сундук</span>
+    </div>
+    <div class="dash-card" id="ballControls" style="margin-top:8px">
+      <span class="dash-title">🟢 Автооткрытие шаров</span>
+      <select id="ballMode" aria-label="Режим открытия шаров">
+        <option value="limited">Все + максимум 500 зелёных</option>
+        <option value="all">Открыть все шары</option>
+      </select>
+      <div id="ballStatus" class="small" role="status" aria-live="polite">Открой экран шаров</div>
+      <button id="ballStart" class="btn" type="button">▶ Запустить</button>
     </div>
     <div id="status" class="dash-status good hidden">Запуск...</div>
     <div id="rumorAutoStatus" class="dash-status hidden" role="status" aria-live="polite"></div>
@@ -1815,7 +1824,7 @@
     else window.prompt('Отчёт закрытия окон:',report);
   };
   function autoAckTick() {
-    if (inventoryAutoRunning) return;
+    if (inventoryAutoRunning || ballRun) return;
     if (!uiSettings.autoAck) return;
     if (document.visibilityState !== 'visible') return;
     if (giftFlowActive && (giftShopOpen() || giftOfferVisible())) return;
@@ -3185,7 +3194,7 @@
   }
   // Старт от реального нажатия; при ошибке показываем причину.
   document.addEventListener('click',e=>{
-    if(!e.isTrusted||inventoryAutoRunning||!uiSettings.autoInventoryCases||
+    if(!e.isTrusted||ballRun||inventoryAutoRunning||!uiSettings.autoInventoryCases||
        document.visibilityState!=='visible'||e.composedPath().includes(host))
       return;
     if(!inventoryShown())return;
@@ -3259,6 +3268,219 @@
       $('ballScreenReport').textContent='✓ Отчёт шаров скопирован';
     }catch{window.prompt('Скопируй отчёт экрана шаров:',report)}
   };
+
+  // ===== АВТООТКРЫТИЕ ШАРОВ =====
+  // Только штатные кнопки игры, без сетевых запросов и без покупки.
+  const BALL_MODE_KEY='hk-helper-ball-mode-v1';
+  const BALL_GREEN_LIMIT=500;
+  let ballRun=null;
+  let ballMode='limited';
+  try{if(localStorage.getItem(BALL_MODE_KEY)==='all')ballMode='all'}catch{}
+  $('ballMode').value=ballMode;
+  $('ballMode').onchange=()=>{
+    if(ballRun)return;
+    ballMode=$('ballMode').value==='all'?'all':'limited';
+    try{localStorage.setItem(BALL_MODE_KEY,ballMode)}catch{}
+    ballStatus(ballMode==='limited'?'Выбери зелёный «Хомячий шар» перед запуском':'Открой экран шаров');
+  };
+  function ballStatus(message){
+    $('ballStatus').textContent=message;
+  }
+  function ballStop(message){
+    ballRun=null;
+    $('ballMode').disabled=false;
+    $('ballStart').textContent='▶ Запустить';
+    ballStatus(message);
+  }
+  const ballText=el=>String(el?.textContent||'').replace(/\s+/g,' ').trim().toLowerCase();
+  function ballImage(el){
+    const img=el?.matches('img')?el:el?.querySelector('img');
+    if(!img)return '';
+    try{return new URL(img.currentSrc||img.src,location.href).pathname.split('/').pop()||''}catch{return ''}
+  }
+  function ballScreen(){
+    const pages=[...document.querySelectorAll('.hamster-balls-page__content')].filter(inventoryVisible);
+    if(pages.length!==1)return null;
+    const page=pages[0],main=page.querySelector('.hamster-balls-page__ball');
+    const carousel=[...page.children].find(el=>[...el.classList].some(c=>c.startsWith('_items-carousel_')));
+    if(!main||!carousel)return null;
+    const quantities=[...carousel.querySelectorAll('.inventory-item__quantity')];
+    if(!quantities.length||quantities.length>40)return null;
+    const cards=[];
+    for(const q of quantities){
+      const raw=ballText(q);
+      if(!/^\d{1,8}$/.test(raw))return null;
+      let card=null;
+      for(let el=q.parentElement;el&&el!==carousel;el=el.parentElement){
+        if(el.querySelectorAll('.inventory-item__quantity').length!==1)break;
+        if(ballImage(el)){card=el;break;}
+      }
+      if(!card)return null;
+      const key=ballImage(card);
+      if(!key||cards.some(c=>c.key===key))return null;
+      cards.push({key,card,count:Number(raw)});
+    }
+    const selectedKey=ballImage(main);
+    const selected=cards.find(c=>c.key===selectedKey)||null;
+    const greenLabels=[...carousel.querySelectorAll('div,span,p,strong,h1,h2,h3,h4')]
+      .filter(el=>inventoryVisible(el)&&ballText(el)==='хомячий шар'&&
+        ![...el.children].some(child=>ballText(child)==='хомячий шар'));
+    const greenSelected=greenLabels.length===1;
+    const hasOpen=[...main.querySelectorAll('div,span,p')].some(el=>ballText(el)==='открыть');
+    return {page,main,carousel,cards,selected,greenSelected,hasOpen};
+  }
+  function ballHit(el){
+    if(!el||!puzzleAckVisible(el))return false;
+    const r=el.getBoundingClientRect();
+    const hit=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+    return Boolean(hit&&(hit===el||el.contains(hit)));
+  }
+  function ballBatch(screen,remaining,limited){
+    if(!screen.hasOpen||!screen.selected)return null;
+    const count=screen.selected.count;
+    const choices=[...screen.main.querySelectorAll('button')]
+      .filter(btn=>!btn.disabled&&!btn.hasAttribute('disabled')&&
+        btn.getAttribute('aria-disabled')!=='true'&&ballHit(btn))
+      .map(btn=>{
+        const text=ballText(btn);
+        const m=text.match(/^[xх×]\s*(1|10|100)$/);
+        return {btn,quantity:text==='все'?count:m?Number(m[1]):0,all:text==='все'};
+      })
+      .filter(c=>c.quantity>0&&c.quantity<=count&&c.quantity<=remaining&&(!limited||!c.all));
+    // В ограниченном режиме «Все» для зелёных никогда не нажимаем.
+    choices.sort((a,b)=>b.quantity-a.quantity||Number(b.all)-Number(a.all));
+    return choices[0]||null;
+  }
+  function ballContinue(){
+    const nodes=[...document.querySelectorAll('div,span,p,button,[role="button"],h1,h2,h3')];
+    const isPrompt=el=>/^нажми(?:те)?,?\s+чтобы\s+продолжить[.!…]?$/.test(ballText(el));
+    const matches=nodes.filter(el=>isPrompt(el)&&puzzleAckVisible(el,true)&&
+      ![...el.children].some(isPrompt));
+    const hits=[];
+    for(const label of matches){
+      const r=label.getBoundingClientRect();
+      const hit=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+      if(hit&&hit!==document.body&&hit!==document.documentElement&&
+        (label.contains(hit)||hit.contains(label))&&puzzleAckVisible(hit)&&!hits.includes(hit))hits.push(hit);
+    }
+    if(hits.length===1)return hits[0];
+    // «Понятно» только при явном заголовке награды.
+    const awarded=nodes.some(el=>/^(?:награды|награда получена|поздравляем|получено)$/.test(ballText(el))&&inventoryVisible(el));
+    if(awarded)return puzzleAckFindButton()?.node||null;
+    return null;
+  }
+  function ballStart(){
+    if(ballRun){ballStop('Остановлено пользователем');return;}
+    if(document.visibilityState!=='visible'||inventoryAutoRunning||giftFlowActive){
+      ballStatus('Заверши другие автоматические действия');return;
+    }
+    const screen=ballScreen();
+    if(!screen||!screen.selected){ballStatus('Не распознан экран или выбранный шар — открой экран шаров');return;}
+    const limited=ballMode==='limited';
+    if(limited&&!screen.greenSelected){
+      ballStatus('Сначала выбери зелёный «Хомячий шар», затем запусти');return;
+    }
+    const greenKey=limited?screen.selected.key:null;
+    const plan=screen.cards.filter(c=>c.count>0).map(c=>({
+      key:c.key,initial:c.count,
+      target:limited&&c.key===greenKey?Math.min(BALL_GREEN_LIMIT,c.count):c.count,
+      done:0
+    }));
+    if(!plan.length){ballStatus('Нет шаров для открытия');return;}
+    ballRun={limited,greenKey,plan,index:0,pending:null,selectKey:null,
+      selectAt:0,readyAt:Date.now()+700,deadline:Date.now()+18000,opened:0};
+    $('ballMode').disabled=true;
+    $('ballStart').textContent='■ Остановить';
+    ballStatus('Запуск: '+plan.reduce((sum,c)=>sum+c.target,0)+' шаров');
+    closeHelperPanel();
+  }
+  $('ballStart').onclick=ballStart;
+  function ballTick(){
+    const a=ballRun;
+    if(!a)return;
+    const now=Date.now();
+    if(document.visibilityState!=='visible'){ballStop('Остановлено: вкладка скрыта');return;}
+    if(now>a.deadline){ballStop('Остановлено: нет подтверждения игры. Открыто подтверждённо '+a.opened);return;}
+    const screen=ballScreen();
+    if(a.pending){
+      const p=a.pending;
+      // Не отправляем следующую команду, пока не подтверждён расход предыдущей.
+      const reward=ballContinue();
+      if(reward){
+        if(!p.ack.has(reward)&&now-p.sentAt>500){
+          p.ack.add(reward);
+          puzzleAckDispatchClick(reward);
+          a.readyAt=now+1000;
+        }
+        return;
+      }
+      if(!screen||!screen.hasOpen||now<a.readyAt)return;
+      const current=screen.cards.find(c=>c.key===p.item.key);
+      if(!current)return;
+      const decrease=p.before-current.count;
+      if(decrease===0)return;
+      if(decrease!==p.quantity){
+        ballStop('Остановлено: ожидался расход '+p.quantity+', игра показала '+decrease);return;
+      }
+      p.item.done+=decrease;
+      a.opened+=decrease;
+      a.pending=null;
+      a.readyAt=now+700;
+      a.deadline=now+18000;
+      ballStatus('Открыто '+a.opened+(a.limited?' · зелёных '+(a.plan.find(c=>c.key===a.greenKey)?.done||0)+'/500':''));
+      return;
+    }
+    if(!screen){ballStop('Остановлено: экран шаров закрыт или изменился');return;}
+    if(now<a.readyAt)return;
+    while(a.index<a.plan.length&&a.plan[a.index].done>=a.plan[a.index].target)a.index++;
+    if(a.index>=a.plan.length){
+      const green=a.plan.find(c=>c.key===a.greenKey);
+      ballStop('Готово: открыто '+a.opened+(green?' · зелёных '+green.done+', осталось '+(green.initial-green.done):''));
+      return;
+    }
+    const item=a.plan[a.index];
+    const card=screen.cards.find(c=>c.key===item.key);
+    if(!card||card.count!==item.initial-item.done){
+      ballStop('Остановлено: количество или состав шаров изменились');return;
+    }
+    if(screen.selected?.key!==item.key){
+      if(a.selectKey===item.key)return;
+      a.selectKey=item.key;a.selectAt=now;a.deadline=now+12000;
+      card.card.scrollIntoView({block:'nearest',inline:'center',behavior:'auto'});
+      card.card.click();
+      ballStatus('Выбираю тип '+(a.index+1)+'/'+a.plan.length);
+      return;
+    }
+    if(a.selectKey){
+      if(now-a.selectAt<650)return;
+      a.selectKey=null;
+      a.readyAt=now+400;
+      return;
+    }
+    const greenLimited=a.limited&&item.key===a.greenKey;
+    // Повторная проверка имени перед любым расходом в ограниченном режиме.
+    if(a.limited&&screen.greenSelected!==greenLimited){
+      ballStop('Остановлено: название выбранного шара не совпадает с планом');return;
+    }
+    const batch=ballBatch(screen,item.target-item.done,greenLimited);
+    if(!batch)return;
+    a.pending={item,before:card.count,quantity:batch.quantity,sentAt:now,ack:new WeakSet()};
+    a.readyAt=now+1400;
+    a.deadline=now+45000;
+    ballStatus('Тип '+(a.index+1)+'/'+a.plan.length+' · открываю '+batch.quantity);
+    batch.btn.click();
+  }
+  // Ручное вмешательство в игру останавливает сеанс, кнопка помощника не мешает.
+  document.addEventListener('pointerdown',e=>{
+    if(ballRun&&e.isTrusted&&!e.composedPath().includes(host))ballStop('Остановлено: ручное действие');
+  },true);
+  document.addEventListener('visibilitychange',()=>{
+    if(ballRun&&document.visibilityState!=='visible')ballStop('Остановлено: вкладка скрыта');
+  });
+  setInterval(()=>{
+    if(!ballRun)return;
+    try{ballTick()}catch(error){ballStop('Остановлено: '+String(error.message||error))}
+  },450);
 
   // ===== АВТОСБОР СЛУХОВ =====
 
