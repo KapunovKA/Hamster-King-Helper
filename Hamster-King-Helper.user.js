@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hamster King Helper Universal
 // @namespace    hamster-king-helper-universal
-// @version      2026.12.13.4
+// @version      2026.12.13.5
 // @description  Слухи, пазл, купоны, красные/зелёные клетки, Enter, Esc и автораскопки
 // @match        https://app.hamsterking.games/*
 // @run-at       document-idle
@@ -3274,6 +3274,7 @@
   const BALL_MODE_KEY='hk-helper-ball-mode-v1';
   const BALL_GREEN_LIMIT=500;
   const BALL_GREEN_BATCH=100;
+  const BALL_GREEN_KEY='hamster_ball_default_icon_v3.png';
   let ballLastTrace=[];
   function ballTrace(message,details={}){
     ballLastTrace.push({time:new Date().toISOString(),message,...details});
@@ -3359,81 +3360,91 @@
     choices.sort((a,b)=>b.quantity-a.quantity||Number(b.all)-Number(a.all));
     return choices[0]||null;
   }
-  // Используем ту же механику, что и существующая клавиша Enter.
-  // Сначала обычный click с координатами; затем последовательность событий в центре.
-  const ballPromptPattern=/нажми(?:те)?[,\s]*\s+чтобы\s+продолжить/i;
-  function ballPrompt(){
-    const nodes=[...document.querySelectorAll('div,span,p,button,[role="button"],h1,h2,h3,h4,footer,strong,label')];
-    const matches=nodes.filter(el=>{
-      if(!inventoryVisible(el))return false;
-      const text=String(el.innerText||el.textContent||'').replace(/\s+/g,' ').trim();
-      return text.length<180&&ballPromptPattern.test(text);
-    });
-    // Вложенные div/span с одинаковой надписью — это одна подсказка, а не разные окна.
-    matches.sort((x,y)=>ballText(x).length-ballText(y).length||
-      Number(x.contains(y))-Number(y.contains(x)));
-    return matches[0]||null;
+  // Реальные слои награды из диагностического отчёта 2026.12.13.
+  // Они остаются поверх обычной панели шаров до завершения обеих стадий.
+  function ballRewardLayer(){
+    const pages=[...document.querySelectorAll('.hamster-balls-page__content')].filter(inventoryVisible);
+    if(pages.length!==1)return null;
+    const page=pages[0];
+    const opener=[...page.querySelectorAll('.cards-opener')].find(inventoryVisible)||null;
+    const bg=[...page.querySelectorAll('.hamster-balls-page__reward-bg')].find(inventoryVisible)||null;
+    return opener||bg?{page,opener,bg}:null;
   }
-  function ballSafeRewardHit(hit,allowPrompt=false){
-    if(!hit||hit===document.documentElement||hit===document.body||
-       hit===host||host.contains(hit))return false;
+  function ballSafeRewardHit(hit,layer=ballRewardLayer()){
+    if(!hit||!layer||hit===host||host.contains(hit)||typeof hit.closest!=='function')return false;
     if(hit.closest('#hk-unified-helper,.menu,.app-back-button,[class*="_items-carousel_"],[class*="_actions_"],[class*="_buttons_"]'))return false;
-    const control=hit.closest('button,[role="button"],a,input,select');
-    return !control||(allowPrompt&&ballPromptPattern.test(ballText(control)));
+    return Boolean(layer.opener?.contains(hit)||layer.bg?.contains(hit));
   }
   function ballContinue(){
-    const prompt=ballPrompt();
-    if(prompt){
-      const rect=prompt.getBoundingClientRect();
-      const cx=rect.left+rect.width/2,cy=rect.top+rect.height/2;
-      const candidates=[
-        {x:cx,y:cy,method:'click',name:'надпись Enter'},
-        {x:Math.round(innerWidth/2),y:Math.round(innerHeight/2),method:'sequence',name:'центр Enter'},
-        {x:Math.round(innerWidth*.5),y:Math.round(innerHeight*.72),method:'click',name:'нижняя область'},
-        {x:cx,y:cy,method:'sequence',name:'надпись с pointerdown'}
-      ];
-      const points=[];
-      for(const point of candidates){
-        if(point.x<0||point.y<0||point.x>=innerWidth||point.y>=innerHeight)continue;
-        const hit=document.elementFromPoint(point.x,point.y);
-        if(ballSafeRewardHit(hit,true))points.push({...point,hit});
-      }
-      return {kind:'prompt',points};
+    const layer=ballRewardLayer();
+    if(!layer)return null;
+    const surface=layer.opener||layer.bg;
+    const rect=surface.getBoundingClientRect();
+    const cx=Math.round(rect.left+rect.width/2);
+    const cy=Math.round(rect.top+rect.height/2);
+    const points=[];
+    const candidates=[{x:cx,y:cy,name:'центр награды'}];
+    const prompt=layer.opener?.querySelector('.tap-to-continue');
+    if(prompt&&inventoryVisible(prompt)){
+      const r=prompt.getBoundingClientRect();
+      candidates.push({x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),name:'нажми, чтобы продолжить'});
     }
-    const nodes=[...document.querySelectorAll('div,span,p,h1,h2,h3')];
-    const awarded=nodes.some(el=>/^(?:награды|награда получена|поздравляем|получено)$/.test(ballText(el))&&inventoryVisible(el));
-    if(awarded){
-      const button=puzzleAckFindButton()?.node;
-      if(button){
-        const r=button.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2;
-        const hit=document.elementFromPoint(x,y);
-        return {kind:'ok',points:hit&&(hit===button||button.contains(hit))?[{x,y,hit,method:'click',name:'Понятно'}]:[]};
-      }
+    candidates.push({x:cx,y:Math.round(rect.top+rect.height*.72),name:'свободная область'});
+    for(const point of candidates){
+      if(point.x<0||point.y<0||point.x>=innerWidth||point.y>=innerHeight)continue;
+      const hit=document.elementFromPoint(point.x,point.y);
+      if(ballSafeRewardHit(hit,layer))points.push({...point,hit});
     }
-    return null;
+    return {kind:'cards-opener',points,prompt:Boolean(prompt&&inventoryVisible(prompt))};
   }
   function ballRewardClick(point){
-    const {x,y,hit}=point;
-    if(document.elementFromPoint(x,y)!==hit||!hit.isConnected)return false;
-    if(point.method==='sequence'){
-      desktopEscapeClick(hit,x,y);
-    }else{
-      hit.dispatchEvent(new MouseEvent('click',{
-        bubbles:true,cancelable:true,composed:true,view:window,clientX:x,clientY:y,button:0
-      }));
+    const {x,y}=point;
+    const hit=document.elementFromPoint(x,y);
+    const layer=ballRewardLayer();
+    if(!ballSafeRewardHit(hit,layer)||!hit.isConnected)return false;
+    const cls=String(hit.className?.baseVal||hit.className||'').slice(0,160);
+    // Нативный click не требует передавать window из песочницы Tampermonkey.
+    // В Safari new MouseEvent(...,{view:window}) мог выбрасывать Type error.
+    ballTrace('reward-click-attempt',{method:point.name,x,y,tag:hit.tagName,cls});
+    try{
+      if(typeof hit.click==='function'){
+        hit.click();
+      }else{
+        const event=document.createEvent('MouseEvents');
+        event.initMouseEvent('click',true,true,null,1,x,y,x,y,false,false,false,false,0,null);
+        hit.dispatchEvent(event);
+      }
+      ballTrace('reward-click',{method:point.name,x,y,tag:hit.tagName,cls});
+      return true;
+    }catch(error){
+      ballTrace('reward-click-error',{name:String(error.name||''),message:String(error.message||error),stack:String(error.stack||'').slice(0,450)});
+      return false;
     }
-    ballTrace('reward-click',{method:point.name,x,y,tag:hit.tagName,cls:String(hit.className?.baseVal||hit.className||'').slice(0,160)});
-    return true;
+  }
+  function ballConfirmedRemaining(screen,p,plan){
+    const current=screen.cards.find(c=>c.key===p.item.key);
+    if(current)return current.count;
+    // Полностью израсходованный тип иногда исчезает из карусели.
+    // Частично открытый зелёный тип никогда не считаем исчезнувшим/нулевым.
+    if(!p.rewardSeen||p.before!==p.quantity)return null;
+    const othersMatch=plan.every(item=>{
+      if(item.key===p.item.key)return true;
+      const expected=item.initial-item.done;
+      const actual=screen.cards.find(c=>c.key===item.key);
+      return actual?actual.count===expected:expected===0;
+    });
+    return othersMatch?0:null;
   }
   function ballStart(){
     if(ballRun){ballStop('Остановлено пользователем');return;}
     if(document.visibilityState!=='visible'||inventoryAutoRunning||giftFlowActive){
       ballStatus('Заверши другие автоматические действия');return;
     }
+    if(ballRewardLayer()){ballStatus('Сначала закрой текущую награду');return;}
     const screen=ballScreen();
     if(!screen||!screen.selected){ballStatus('Не распознан экран или выбранный шар — открой экран шаров');return;}
     const limited=ballMode==='limited';
-    if(limited&&!screen.greenSelected){
+    if(limited&&(!screen.greenSelected||screen.selected.key!==BALL_GREEN_KEY)){
       ballStatus('Сначала выбери зелёный «Хомячий шар», затем запусти');return;
     }
     const greenKey=limited?screen.selected.key:null;
@@ -3465,19 +3476,24 @@
       // Не отправляем следующую команду, пока не подтверждён расход предыдущей.
       const reward=ballContinue();
       if(reward){
-        if(!p.rewardSeen){p.rewardSeen=true;a.deadline=now+120000;ballTrace('reward-visible',{kind:reward.kind,points:reward.points.length});}
-        if(now-p.sentAt<1000||now-(p.lastAckAt||0)<1800)return;
-        if(!reward.points.length||p.ackAttempts>=4){
+        p.clearSince=0;
+        if(!p.rewardSeen){
+          p.rewardSeen=true;p.rewardAt=now;a.deadline=now+120000;
+          ballTrace('reward-visible',{kind:reward.kind,points:reward.points.length,prompt:reward.prompt});
+        }
+        // Первое нажатие пропускает/завершает анимацию, второе закрывает награду.
+        // Каждый клик разрешён только пока реальный слой награды существует.
+        if(now-p.rewardAt<900||now-(p.lastAckAt||0)<1100)return;
+        if(!reward.points.length||p.ackAttempts>=6){
           ballStatus('Нажми на награду вручную — сеанс продолжится (открыто '+a.opened+')');
           return;
         }
-        const point=reward.points[p.ackAttempts%reward.points.length];
-        if(ballRewardClick(point)){
-          p.ackAttempts++;
-          p.lastAckAt=now;
-          a.readyAt=now+1400;
-          ballStatus('Закрываю награду ('+p.ackAttempts+'/4)');
-        }
+        const point=reward.points[p.ackAttempts<2?0:p.ackAttempts%reward.points.length];
+        p.ackAttempts++;
+        p.lastAckAt=now;
+        a.readyAt=now+1000;
+        const ok=ballRewardClick(point);
+        ballStatus('Закрываю награду: нажатие '+p.ackAttempts+(ok?'':' (повтор)'));
         return;
       }
       if(!screen||!screen.hasOpen){
@@ -3488,23 +3504,26 @@
         if(now-p.sentAt>7000)ballStatus('Ожидаю награду или возврат к шарам');
         return;
       }
-      if(now<a.readyAt)return;
-      const current=screen.cards.find(c=>c.key===p.item.key);
-      if(!current)return;
-      const decrease=p.before-current.count;
+      if(!p.clearSince)p.clearSince=now;
+      // После исчезновения обоих слоёв даём игре обновить DOM и остатки.
+      if(now<a.readyAt||now-p.clearSince<700)return;
+      const remaining=ballConfirmedRemaining(screen,p,a.plan);
+      if(remaining===null)return;
+      const decrease=p.before-remaining;
       if(decrease===0)return;
       if(decrease!==p.quantity){
         ballStop('Остановлено: ожидался расход '+p.quantity+', игра показала '+decrease);return;
       }
       p.item.done+=decrease;
       a.opened+=decrease;
-      ballTrace('confirmed',{key:p.item.key,quantity:decrease,remaining:current.count,opened:a.opened});
+      ballTrace('confirmed',{key:p.item.key,quantity:decrease,remaining,opened:a.opened,ackAttempts:p.ackAttempts});
       a.pending=null;
       a.readyAt=now+700;
       a.deadline=now+18000;
       ballStatus('Открыто '+a.opened+(a.limited?' · зелёных '+(a.plan.find(c=>c.key===a.greenKey)?.done||0)+'/500':''));
       return;
     }
+    if(ballRewardLayer()){ballStop('Остановлено: обнаружена награда вне текущей партии');return;}
     if(!screen){ballStop('Остановлено: экран шаров закрыт или изменился');return;}
     if(now<a.readyAt)return;
     while(a.index<a.plan.length&&a.plan[a.index].done>=a.plan[a.index].target)a.index++;
@@ -3534,7 +3553,7 @@
     }
     const greenLimited=a.limited&&item.key===a.greenKey;
     // Повторная проверка имени перед любым расходом в ограниченном режиме.
-    if(a.limited&&screen.greenSelected!==greenLimited){
+    if(a.limited&&(screen.greenSelected!==greenLimited||(item.key===BALL_GREEN_KEY)!==greenLimited)){
       ballStop('Остановлено: название выбранного шара не совпадает с планом');return;
     }
     const batch=ballBatch(screen,item.target-item.done,greenLimited);
@@ -3552,7 +3571,7 @@
   // Ручное вмешательство в игру останавливает сеанс, кнопка помощника не мешает.
   document.addEventListener('pointerdown',e=>{
     if(!ballRun||!e.isTrusted||e.composedPath().includes(host))return;
-    if(ballRun.pending&&ballPrompt()&&ballSafeRewardHit(e.target,true)){
+    if(ballRun.pending&&ballSafeRewardHit(e.target)){
       ballRun.pending.lastAckAt=Date.now();
       ballRun.readyAt=Date.now()+1400;
       ballRun.deadline=Date.now()+45000;
@@ -3566,7 +3585,10 @@
   });
   setInterval(()=>{
     if(!ballRun)return;
-    try{ballTick()}catch(error){ballStop('Остановлено: '+String(error.message||error))}
+    try{ballTick()}catch(error){
+      ballTrace('error',{name:String(error.name||''),message:String(error.message||error),stack:String(error.stack||'').slice(0,700)});
+      ballStop('Остановлено: '+String(error.message||error));
+    }
   },450);
 
   // ===== АВТОСБОР СЛУХОВ =====
