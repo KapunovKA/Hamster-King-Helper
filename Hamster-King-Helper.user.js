@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hamster King Helper Universal
 // @namespace    hamster-king-helper-universal
-// @version      2026.12.06.2
+// @version      2026.12.13.1
 // @description  Слухи, пазл, купоны, красные/зелёные клетки, Enter, Esc и автораскопки
 // @match        https://app.hamsterking.games/*
 // @run-at       document-idle
@@ -392,6 +392,7 @@
       <label class="setting-row"><input type="checkbox" data-setting="autoPuzzleAction"> 🧩 Пазл: нажимать кнопки действий в карточках (расходует ресурсы)</label>
       <label class="setting-row"><input type="checkbox" data-setting="autoDigSite"> ⛏️ Автонажатие в окне «Место раскопок» (расходует ресурсы)</label>
       <button id="autoAckReport" class="btn" type="button">🗨 Отчёт закрытия окон</button>
+      <button id="ballScreenReport" class="btn" type="button">🟢 Отчёт экрана шаров</button>
       <div class="small">Галочки «Что показывать» скрывают элементы. Галочки «Автоматизация» управляют сбором, не скрывая кнопки. Настройки сохраняются автоматически.</div>
     </div>
 
@@ -3212,6 +3213,52 @@
     inventoryAutoStatus('Нашёл первый сундук ('+count+'), ожидаю окно');
   },true);
   setInterval(inventoryAutoTick,450);
+
+  // ===== ШАРЫ: ДИАГНОСТИКА ЭКРАНА (БЕЗ ИГРОВЫХ ДЕЙСТВИЙ) =====
+  function ballScreenDiagnostic(){
+    const normalized=el=>String(el?.innerText||el?.textContent||'').replace(/\s+/g,' ').trim();
+    const interesting=/^(?:открыть|все|[xх×]\s*(?:1|10|100|500)|хомячий шар|\d+\s+шар(?:а|ов)?\s+до гарантированного.{0,70}|нажми(?:те)?,?\s+чтобы продолжить[.!…]?|понятно|награды|получено)$/i;
+    const rect=el=>{
+      const r=el.getBoundingClientRect();
+      return {x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height)};
+    };
+    const describe=el=>{
+      const text=normalized(el),r=rect(el),style=getComputedStyle(el);
+      const img=el.matches('img')?el:el.querySelector('img');
+      let image='';
+      try{if(img)image=new URL(img.currentSrc||img.src,location.href).pathname.split('/').pop().slice(0,120)}catch{}
+      return {tag:el.tagName,cls:String(el.className?.baseVal||el.className||'').slice(0,180),
+        role:el.getAttribute('role'),selected:el.getAttribute('aria-selected'),
+        pressed:el.getAttribute('aria-pressed'),disabled:el.hasAttribute('disabled')||el.getAttribute('aria-disabled')==='true',
+        text:interesting.test(text)||/^\d{1,8}$/.test(text)?text:'',
+        image,rect:r,cursor:style.cursor,border:style.borderColor,
+        overflowX:style.overflowX,scrollWidth:el.scrollWidth,clientWidth:el.clientWidth,
+        children:el.children.length};
+    };
+    const nodes=[...document.querySelectorAll('button,[role="button"],div,span,p,h1,h2,h3,h4,strong')]
+      .filter(el=>interesting.test(normalized(el))&&inventoryVisible(el)&&
+        ![...el.children].some(child=>normalized(child)===normalized(el)));
+    const anchors=nodes.slice(0,20).map(el=>{
+      const ancestors=[];
+      for(let p=el,d=0;p&&p!==document.body&&p!==document.documentElement&&d<8;p=p.parentElement,d++){
+        ancestors.push({...describe(p),items:[...p.children].slice(0,35).map(child=>{
+          const counts=[...child.querySelectorAll('span,div,strong,p')]
+            .filter(n=>/^\d{1,8}$/.test(normalized(n))&&![...n.children].some(c=>normalized(c)===normalized(n)))
+            .slice(0,8).map(describe);
+          return {...describe(child),counts};
+        })});
+      }
+      return {label:normalized(el),ancestors};
+    });
+    return JSON.stringify({version:SCRIPT_VERSION,viewport:{w:innerWidth,h:innerHeight},anchors},null,2);
+  }
+  $('ballScreenReport').onclick=async()=>{
+    const report=ballScreenDiagnostic();
+    try{
+      await navigator.clipboard.writeText(report);
+      $('ballScreenReport').textContent='✓ Отчёт шаров скопирован';
+    }catch{window.prompt('Скопируй отчёт экрана шаров:',report)}
+  };
 
   // ===== АВТОСБОР СЛУХОВ =====
 
