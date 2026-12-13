@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hamster King Helper Universal
 // @namespace    hamster-king-helper-universal
-// @version      2026.12.13.3
+// @version      2026.12.13.4
 // @description  Слухи, пазл, купоны, красные/зелёные клетки, Enter, Esc и автораскопки
 // @match        https://app.hamsterking.games/*
 // @run-at       document-idle
@@ -3259,7 +3259,7 @@
       }
       return {label:normalized(el),ancestors};
     });
-    return JSON.stringify({version:SCRIPT_VERSION,viewport:{w:innerWidth,h:innerHeight},anchors},null,2);
+    return JSON.stringify({version:SCRIPT_VERSION,viewport:{w:innerWidth,h:innerHeight},ballTrace:ballLastTrace,anchors},null,2);
   }
   $('ballScreenReport').onclick=async()=>{
     const report=ballScreenDiagnostic();
@@ -3273,6 +3273,12 @@
   // Только штатные кнопки игры, без сетевых запросов и без покупки.
   const BALL_MODE_KEY='hk-helper-ball-mode-v1';
   const BALL_GREEN_LIMIT=500;
+  const BALL_GREEN_BATCH=100;
+  let ballLastTrace=[];
+  function ballTrace(message,details={}){
+    ballLastTrace.push({time:new Date().toISOString(),message,...details});
+    if(ballLastTrace.length>40)ballLastTrace.shift();
+  }
   let ballRun=null;
   let ballMode='limited';
   try{if(localStorage.getItem(BALL_MODE_KEY)==='all')ballMode='all'}catch{}
@@ -3287,6 +3293,7 @@
     $('ballStatus').textContent=message;
   }
   function ballStop(message){
+    ballTrace('stop',{message,opened:ballRun?.opened||0,pending:ballRun?.pending?.quantity||0});
     ballRun=null;
     $('ballMode').disabled=false;
     $('ballStart').textContent='▶ Запустить';
@@ -3347,45 +3354,60 @@
         return {btn,quantity:text==='все'?count:m?Number(m[1]):0,all:text==='все'};
       })
       .filter(c=>c.quantity>0&&c.quantity<=count&&c.quantity<=remaining&&(!limited||!c.all));
-    // В ограниченном режиме «Все» для зелёных никогда не нажимаем.
+    // Зелёные: строго x100, без «Все», x10 или x1.
+    if(limited)return choices.find(c=>c.quantity===BALL_GREEN_BATCH&&!c.all)||null;
     choices.sort((a,b)=>b.quantity-a.quantity||Number(b.all)-Number(a.all));
     return choices[0]||null;
   }
-  // Экран результата шаров закрывается кликом по любой свободной области.
-  // Надпись может иметь pointer-events:none: используем реальный hit-test.
-  function ballContinue(){
+  // Используем ту же механику, что и существующая клавиша Enter.
+  // Сначала обычный click с координатами; затем последовательность событий в центре.
+  const ballPromptPattern=/нажми(?:те)?[,\s]*\s+чтобы\s+продолжить/i;
+  function ballPrompt(){
     const nodes=[...document.querySelectorAll('div,span,p,button,[role="button"],h1,h2,h3,h4,footer,strong,label')];
-    const isPrompt=el=>/^нажми(?:те)?[,\s]*\s+чтобы\s+продолжить[.!…]?$/.test(ballText(el));
-    const matches=nodes.filter(el=>isPrompt(el)&&inventoryVisible(el)&&
-      ![...el.children].some(isPrompt));
-    if(matches.length){
-      if(matches.length!==1)return {kind:'prompt',points:[]};
-      const label=matches[0];
-      const rect=label.getBoundingClientRect();
+    const matches=nodes.filter(el=>{
+      if(!inventoryVisible(el))return false;
+      const text=String(el.innerText||el.textContent||'').replace(/\s+/g,' ').trim();
+      return text.length<180&&ballPromptPattern.test(text);
+    });
+    // Вложенные div/span с одинаковой надписью — это одна подсказка, а не разные окна.
+    matches.sort((x,y)=>ballText(x).length-ballText(y).length||
+      Number(x.contains(y))-Number(y.contains(x)));
+    return matches[0]||null;
+  }
+  function ballSafeRewardHit(hit,allowPrompt=false){
+    if(!hit||hit===document.documentElement||hit===document.body||
+       hit===host||host.contains(hit))return false;
+    if(hit.closest('#hk-unified-helper,.menu,.app-back-button,[class*="_items-carousel_"],[class*="_actions_"],[class*="_buttons_"]'))return false;
+    const control=hit.closest('button,[role="button"],a,input,select');
+    return !control||(allowPrompt&&ballPromptPattern.test(ballText(control)));
+  }
+  function ballContinue(){
+    const prompt=ballPrompt();
+    if(prompt){
+      const rect=prompt.getBoundingClientRect();
       const cx=rect.left+rect.width/2,cy=rect.top+rect.height/2;
-      const candidates=[[cx,cy],[innerWidth*.5,innerHeight*.70],
-        [innerWidth*.5,innerHeight*.36],[innerWidth*.28,innerHeight*.70]];
+      const candidates=[
+        {x:cx,y:cy,method:'click',name:'надпись Enter'},
+        {x:Math.round(innerWidth/2),y:Math.round(innerHeight/2),method:'sequence',name:'центр Enter'},
+        {x:Math.round(innerWidth*.5),y:Math.round(innerHeight*.72),method:'click',name:'нижняя область'},
+        {x:cx,y:cy,method:'sequence',name:'надпись с pointerdown'}
+      ];
       const points=[];
-      for(const [x,y] of candidates){
-        if(x<0||y<0||x>=innerWidth||y>=innerHeight)continue;
-        const hit=document.elementFromPoint(x,y);
-        if(!hit||hit===document.documentElement||hit===document.body||
-          hit===host||host.contains(hit)||hit.closest('#hk-unified-helper,.menu,.app-back-button,[class*="_items-carousel_"]'))continue;
-        // Не нажимаем кнопки открытия или другие игровые действия.
-        const control=hit.closest('button,[role="button"],a,input');
-        if(control&&!isPrompt(control))continue;
-        if(hit.closest('[class*="_actions_"],[class*="_buttons_"]'))continue;
-        points.push({x,y,hit});
+      for(const point of candidates){
+        if(point.x<0||point.y<0||point.x>=innerWidth||point.y>=innerHeight)continue;
+        const hit=document.elementFromPoint(point.x,point.y);
+        if(ballSafeRewardHit(hit,true))points.push({...point,hit});
       }
       return {kind:'prompt',points};
     }
+    const nodes=[...document.querySelectorAll('div,span,p,h1,h2,h3')];
     const awarded=nodes.some(el=>/^(?:награды|награда получена|поздравляем|получено)$/.test(ballText(el))&&inventoryVisible(el));
     if(awarded){
       const button=puzzleAckFindButton()?.node;
       if(button){
         const r=button.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2;
         const hit=document.elementFromPoint(x,y);
-        return {kind:'ok',points:hit&&(hit===button||button.contains(hit))?[{x,y,hit}]:[]};
+        return {kind:'ok',points:hit&&(hit===button||button.contains(hit))?[{x,y,hit,method:'click',name:'Понятно'}]:[]};
       }
     }
     return null;
@@ -3393,15 +3415,14 @@
   function ballRewardClick(point){
     const {x,y,hit}=point;
     if(document.elementFromPoint(x,y)!==hit||!hit.isConnected)return false;
-    const common={bubbles:true,cancelable:true,composed:true,view:window,clientX:x,clientY:y,button:0};
-    if(typeof PointerEvent==='function')
-      hit.dispatchEvent(new PointerEvent('pointerdown',{...common,pointerId:1,pointerType:'mouse',isPrimary:true,buttons:1}));
-    hit.dispatchEvent(new MouseEvent('mousedown',{...common,buttons:1}));
-    if(typeof PointerEvent==='function')
-      hit.dispatchEvent(new PointerEvent('pointerup',{...common,pointerId:1,pointerType:'mouse',isPrimary:true,buttons:0}));
-    hit.dispatchEvent(new MouseEvent('mouseup',{...common,buttons:0}));
-    // В отличие от element.click(), координаты соответствуют реальному месту на экране.
-    if(hit.isConnected)hit.dispatchEvent(new MouseEvent('click',{...common,buttons:0}));
+    if(point.method==='sequence'){
+      desktopEscapeClick(hit,x,y);
+    }else{
+      hit.dispatchEvent(new MouseEvent('click',{
+        bubbles:true,cancelable:true,composed:true,view:window,clientX:x,clientY:y,button:0
+      }));
+    }
+    ballTrace('reward-click',{method:point.name,x,y,tag:hit.tagName,cls:String(hit.className?.baseVal||hit.className||'').slice(0,160)});
     return true;
   }
   function ballStart(){
@@ -3418,10 +3439,12 @@
     const greenKey=limited?screen.selected.key:null;
     const plan=screen.cards.filter(c=>c.count>0).map(c=>({
       key:c.key,initial:c.count,
-      target:limited&&c.key===greenKey?Math.min(BALL_GREEN_LIMIT,c.count):c.count,
+      target:limited&&c.key===greenKey?Math.min(BALL_GREEN_LIMIT,Math.floor(c.count/BALL_GREEN_BATCH)*BALL_GREEN_BATCH):c.count,
       done:0
     }));
-    if(!plan.length){ballStatus('Нет шаров для открытия');return;}
+    if(!plan.some(c=>c.target>0)){ballStatus('Нет шаров для открытия выбранными партиями');return;}
+    ballLastTrace=[];
+    ballTrace('start',{mode:ballMode,plan:plan.map(c=>({key:c.key,initial:c.initial,target:c.target}))});
     ballRun={limited,greenKey,plan,index:0,pending:null,selectKey:null,
       selectAt:0,readyAt:Date.now()+700,deadline:Date.now()+18000,opened:0};
     $('ballMode').disabled=true;
@@ -3442,24 +3465,30 @@
       // Не отправляем следующую команду, пока не подтверждён расход предыдущей.
       const reward=ballContinue();
       if(reward){
-        if(now-p.sentAt<800||now-(p.lastAckAt||0)<1500)return;
-        if(!reward.points.length){
-          ballStatus('Награда: ожидаю доступную область для продолжения');
+        if(!p.rewardSeen){p.rewardSeen=true;a.deadline=now+120000;ballTrace('reward-visible',{kind:reward.kind,points:reward.points.length});}
+        if(now-p.sentAt<1000||now-(p.lastAckAt||0)<1800)return;
+        if(!reward.points.length||p.ackAttempts>=4){
+          ballStatus('Нажми на награду вручную — сеанс продолжится (открыто '+a.opened+')');
           return;
-        }
-        if(p.ackAttempts>=4){
-          ballStop('Остановлено: экран награды не закрылся после 4 попыток');return;
         }
         const point=reward.points[p.ackAttempts%reward.points.length];
         if(ballRewardClick(point)){
           p.ackAttempts++;
           p.lastAckAt=now;
-          a.readyAt=now+1100;
+          a.readyAt=now+1400;
           ballStatus('Закрываю награду ('+p.ackAttempts+'/4)');
         }
         return;
       }
-      if(!screen||!screen.hasOpen||now<a.readyAt)return;
+      if(!screen||!screen.hasOpen){
+        if(!p.waitLogged&&now-p.sentAt>2500){
+          p.waitLogged=true;
+          ballTrace('waiting-result',{screen:Boolean(screen),hasOpen:Boolean(screen?.hasOpen)});
+        }
+        if(now-p.sentAt>7000)ballStatus('Ожидаю награду или возврат к шарам');
+        return;
+      }
+      if(now<a.readyAt)return;
       const current=screen.cards.find(c=>c.key===p.item.key);
       if(!current)return;
       const decrease=p.before-current.count;
@@ -3469,6 +3498,7 @@
       }
       p.item.done+=decrease;
       a.opened+=decrease;
+      ballTrace('confirmed',{key:p.item.key,quantity:decrease,remaining:current.count,opened:a.opened});
       a.pending=null;
       a.readyAt=now+700;
       a.deadline=now+18000;
@@ -3508,16 +3538,28 @@
       ballStop('Остановлено: название выбранного шара не совпадает с планом');return;
     }
     const batch=ballBatch(screen,item.target-item.done,greenLimited);
-    if(!batch)return;
+    if(!batch){
+      ballStatus(greenLimited?'Ожидаю доступную кнопку x100':'Ожидаю кнопку открытия');
+      return;
+    }
     a.pending={item,before:card.count,quantity:batch.quantity,sentAt:now,ackAttempts:0,lastAckAt:0};
     a.readyAt=now+1400;
     a.deadline=now+45000;
-    ballStatus('Тип '+(a.index+1)+'/'+a.plan.length+' · открываю '+batch.quantity);
+    ballTrace('open',{key:item.key,quantity:batch.quantity,before:card.count,button:ballText(batch.btn)});
+    ballStatus(greenLimited?'Зелёные: партия '+(item.done/BALL_GREEN_BATCH+1)+'/'+(item.target/BALL_GREEN_BATCH)+' (x100)':'Тип '+(a.index+1)+'/'+a.plan.length+' · открываю '+batch.quantity);
     batch.btn.click();
   }
   // Ручное вмешательство в игру останавливает сеанс, кнопка помощника не мешает.
   document.addEventListener('pointerdown',e=>{
-    if(ballRun&&e.isTrusted&&!e.composedPath().includes(host))ballStop('Остановлено: ручное действие');
+    if(!ballRun||!e.isTrusted||e.composedPath().includes(host))return;
+    if(ballRun.pending&&ballPrompt()&&ballSafeRewardHit(e.target,true)){
+      ballRun.pending.lastAckAt=Date.now();
+      ballRun.readyAt=Date.now()+1400;
+      ballRun.deadline=Date.now()+45000;
+      ballTrace('manual-reward-click');
+      return;
+    }
+    ballStop('Остановлено: ручное действие');
   },true);
   document.addEventListener('visibilitychange',()=>{
     if(ballRun&&document.visibilityState!=='visible')ballStop('Остановлено: вкладка скрыта');
