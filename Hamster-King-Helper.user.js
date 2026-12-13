@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hamster King Helper Universal
 // @namespace    hamster-king-helper-universal
-// @version      2026.12.13.2
+// @version      2026.12.13.3
 // @description  Слухи, пазл, купоны, красные/зелёные клетки, Enter, Esc и автораскопки
 // @match        https://app.hamsterking.games/*
 // @run-at       document-idle
@@ -3351,23 +3351,58 @@
     choices.sort((a,b)=>b.quantity-a.quantity||Number(b.all)-Number(a.all));
     return choices[0]||null;
   }
+  // Экран результата шаров закрывается кликом по любой свободной области.
+  // Надпись может иметь pointer-events:none: используем реальный hit-test.
   function ballContinue(){
-    const nodes=[...document.querySelectorAll('div,span,p,button,[role="button"],h1,h2,h3')];
-    const isPrompt=el=>/^нажми(?:те)?,?\s+чтобы\s+продолжить[.!…]?$/.test(ballText(el));
-    const matches=nodes.filter(el=>isPrompt(el)&&puzzleAckVisible(el,true)&&
+    const nodes=[...document.querySelectorAll('div,span,p,button,[role="button"],h1,h2,h3,h4,footer,strong,label')];
+    const isPrompt=el=>/^нажми(?:те)?[,\s]*\s+чтобы\s+продолжить[.!…]?$/.test(ballText(el));
+    const matches=nodes.filter(el=>isPrompt(el)&&inventoryVisible(el)&&
       ![...el.children].some(isPrompt));
-    const hits=[];
-    for(const label of matches){
-      const r=label.getBoundingClientRect();
-      const hit=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
-      if(hit&&hit!==document.body&&hit!==document.documentElement&&
-        (label.contains(hit)||hit.contains(label))&&puzzleAckVisible(hit)&&!hits.includes(hit))hits.push(hit);
+    if(matches.length){
+      if(matches.length!==1)return {kind:'prompt',points:[]};
+      const label=matches[0];
+      const rect=label.getBoundingClientRect();
+      const cx=rect.left+rect.width/2,cy=rect.top+rect.height/2;
+      const candidates=[[cx,cy],[innerWidth*.5,innerHeight*.70],
+        [innerWidth*.5,innerHeight*.36],[innerWidth*.28,innerHeight*.70]];
+      const points=[];
+      for(const [x,y] of candidates){
+        if(x<0||y<0||x>=innerWidth||y>=innerHeight)continue;
+        const hit=document.elementFromPoint(x,y);
+        if(!hit||hit===document.documentElement||hit===document.body||
+          hit===host||host.contains(hit)||hit.closest('#hk-unified-helper,.menu,.app-back-button,[class*="_items-carousel_"]'))continue;
+        // Не нажимаем кнопки открытия или другие игровые действия.
+        const control=hit.closest('button,[role="button"],a,input');
+        if(control&&!isPrompt(control))continue;
+        if(hit.closest('[class*="_actions_"],[class*="_buttons_"]'))continue;
+        points.push({x,y,hit});
+      }
+      return {kind:'prompt',points};
     }
-    if(hits.length===1)return hits[0];
-    // «Понятно» только при явном заголовке награды.
     const awarded=nodes.some(el=>/^(?:награды|награда получена|поздравляем|получено)$/.test(ballText(el))&&inventoryVisible(el));
-    if(awarded)return puzzleAckFindButton()?.node||null;
+    if(awarded){
+      const button=puzzleAckFindButton()?.node;
+      if(button){
+        const r=button.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2;
+        const hit=document.elementFromPoint(x,y);
+        return {kind:'ok',points:hit&&(hit===button||button.contains(hit))?[{x,y,hit}]:[]};
+      }
+    }
     return null;
+  }
+  function ballRewardClick(point){
+    const {x,y,hit}=point;
+    if(document.elementFromPoint(x,y)!==hit||!hit.isConnected)return false;
+    const common={bubbles:true,cancelable:true,composed:true,view:window,clientX:x,clientY:y,button:0};
+    if(typeof PointerEvent==='function')
+      hit.dispatchEvent(new PointerEvent('pointerdown',{...common,pointerId:1,pointerType:'mouse',isPrimary:true,buttons:1}));
+    hit.dispatchEvent(new MouseEvent('mousedown',{...common,buttons:1}));
+    if(typeof PointerEvent==='function')
+      hit.dispatchEvent(new PointerEvent('pointerup',{...common,pointerId:1,pointerType:'mouse',isPrimary:true,buttons:0}));
+    hit.dispatchEvent(new MouseEvent('mouseup',{...common,buttons:0}));
+    // В отличие от element.click(), координаты соответствуют реальному месту на экране.
+    if(hit.isConnected)hit.dispatchEvent(new MouseEvent('click',{...common,buttons:0}));
+    return true;
   }
   function ballStart(){
     if(ballRun){ballStop('Остановлено пользователем');return;}
@@ -3407,10 +3442,20 @@
       // Не отправляем следующую команду, пока не подтверждён расход предыдущей.
       const reward=ballContinue();
       if(reward){
-        if(!p.ack.has(reward)&&now-p.sentAt>500){
-          p.ack.add(reward);
-          puzzleAckDispatchClick(reward);
-          a.readyAt=now+1000;
+        if(now-p.sentAt<800||now-(p.lastAckAt||0)<1500)return;
+        if(!reward.points.length){
+          ballStatus('Награда: ожидаю доступную область для продолжения');
+          return;
+        }
+        if(p.ackAttempts>=4){
+          ballStop('Остановлено: экран награды не закрылся после 4 попыток');return;
+        }
+        const point=reward.points[p.ackAttempts%reward.points.length];
+        if(ballRewardClick(point)){
+          p.ackAttempts++;
+          p.lastAckAt=now;
+          a.readyAt=now+1100;
+          ballStatus('Закрываю награду ('+p.ackAttempts+'/4)');
         }
         return;
       }
@@ -3464,7 +3509,7 @@
     }
     const batch=ballBatch(screen,item.target-item.done,greenLimited);
     if(!batch)return;
-    a.pending={item,before:card.count,quantity:batch.quantity,sentAt:now,ack:new WeakSet()};
+    a.pending={item,before:card.count,quantity:batch.quantity,sentAt:now,ackAttempts:0,lastAckAt:0};
     a.readyAt=now+1400;
     a.deadline=now+45000;
     ballStatus('Тип '+(a.index+1)+'/'+a.plan.length+' · открываю '+batch.quantity);
