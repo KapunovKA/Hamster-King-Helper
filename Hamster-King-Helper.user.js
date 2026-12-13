@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hamster King Helper Universal
 // @namespace    hamster-king-helper-universal
-// @version      2026.12.13.6
+// @version      2026.12.13.7
 // @description  Слухи, пазл, купоны, красные/зелёные клетки, Enter, Esc и автораскопки
 // @match        https://app.hamsterking.games/*
 // @run-at       document-idle
@@ -3274,6 +3274,9 @@
   const BALL_MODE_KEY='hk-helper-ball-mode-v1';
   const BALL_GREEN_LIMIT=500;
   const BALL_GREEN_BATCH=100;
+  // Быстрые интервалы только для шаров; сетевые таймауты и проверки расхода прежние.
+  const BALL_TIMING={poll:150,start:200,firstAck:450,nextAck:650,retryAck:1100,
+    afterAck:350,clear:250,nextBatch:150,select:300,afterSelect:150};
   const BALL_GREEN_KEY='hamster_ball_default_icon_v3.png';
   let ballLastTrace=[];
   function ballTrace(message,details={}){
@@ -3457,7 +3460,7 @@
     ballLastTrace=[];
     ballTrace('start',{mode:ballMode,plan:plan.map(c=>({key:c.key,initial:c.initial,target:c.target}))});
     ballRun={limited,greenKey,plan,index:0,pending:null,selectKey:null,
-      selectAt:0,readyAt:Date.now()+700,deadline:Date.now()+18000,opened:0};
+      selectAt:0,readyAt:Date.now()+BALL_TIMING.start,deadline:Date.now()+18000,opened:0};
     $('ballMode').disabled=true;
     $('ballStart').textContent='■ Остановить';
     ballStatus('Запуск: '+plan.reduce((sum,c)=>sum+c.target,0)+' шаров');
@@ -3470,7 +3473,6 @@
     const now=Date.now();
     if(document.visibilityState!=='visible'){ballStop('Остановлено: вкладка скрыта');return;}
     if(now>a.deadline){ballStop('Остановлено: нет подтверждения игры. Открыто подтверждённо '+a.opened);return;}
-    const screen=ballScreen();
     if(a.pending){
       const p=a.pending;
       // Не отправляем следующую команду, пока не подтверждён расход предыдущей.
@@ -3483,19 +3485,21 @@
         }
         // Первое нажатие пропускает/завершает анимацию, второе закрывает награду.
         // Каждый клик разрешён только пока реальный слой награды существует.
-        if(now-p.rewardAt<900||now-(p.lastAckAt||0)<1100)return;
-        if(!reward.points.length||p.ackAttempts>=6){
+        const gap=p.ackAttempts<2?BALL_TIMING.nextAck:BALL_TIMING.retryAck;
+        if(now-p.rewardAt<BALL_TIMING.firstAck||now-(p.lastAckAt||0)<gap)return;
+        if(!reward.points.length||p.ackAttempts>=8){
           ballStatus('Нажми на награду вручную — сеанс продолжится (открыто '+a.opened+')');
           return;
         }
         const point=reward.points[p.ackAttempts<2?0:p.ackAttempts%reward.points.length];
         p.ackAttempts++;
         p.lastAckAt=now;
-        a.readyAt=now+1000;
+        a.readyAt=now+BALL_TIMING.afterAck;
         const ok=ballRewardClick(point);
         ballStatus('Закрываю награду: нажатие '+p.ackAttempts+(ok?'':' (повтор)'));
         return;
       }
+      const screen=ballScreen();
       // При остатке 0 игра заменяет «Открыть» на «Получить».
       // Подтверждение расхода не должно зависеть от наличия кнопок открытия.
       if(!screen){
@@ -3509,7 +3513,9 @@
       }
       if(!p.clearSince)p.clearSince=now;
       // После исчезновения обоих слоёв даём игре обновить DOM и остатки.
-      if(now<a.readyAt||now-p.clearSince<700)return;
+      if(now<a.readyAt||now-p.clearSince<BALL_TIMING.clear)return;
+      // Если награда не была обнаружена, сохраняем прежний запас времени.
+      if(!p.rewardSeen&&now-p.sentAt<1400)return;
       const remaining=ballConfirmedRemaining(screen,p,a.plan);
       if(remaining===null){
         if(!p.countWaitLogged){
@@ -3528,15 +3534,16 @@
       ballTrace('confirmed',{key:p.item.key,quantity:decrease,remaining,opened:a.opened,ackAttempts:p.ackAttempts});
       if(remaining===0)ballTrace('skip-empty',{key:p.item.key});
       a.pending=null;
-      a.readyAt=now+700;
+      a.readyAt=now+BALL_TIMING.nextBatch;
       a.deadline=now+18000;
       ballStatus(remaining===0?'Тип исчерпан — перехожу к следующему · открыто '+a.opened:
         'Открыто '+a.opened+(a.limited?' · зелёных '+(a.plan.find(c=>c.key===a.greenKey)?.done||0)+'/500':''));
       return;
     }
-    if(ballRewardLayer()){ballStop('Остановлено: обнаружена награда вне текущей партии');return;}
-    if(!screen){ballStop('Остановлено: экран шаров закрыт или изменился');return;}
     if(now<a.readyAt)return;
+    if(ballRewardLayer()){ballStop('Остановлено: обнаружена награда вне текущей партии');return;}
+    const screen=ballScreen();
+    if(!screen){ballStop('Остановлено: экран шаров закрыт или изменился');return;}
     while(a.index<a.plan.length&&a.plan[a.index].done>=a.plan[a.index].target)a.index++;
     if(a.index>=a.plan.length){
       const green=a.plan.find(c=>c.key===a.greenKey);
@@ -3558,15 +3565,15 @@
       return;
     }
     if(a.selectKey){
-      if(now-a.selectAt<650)return;
+      if(now-a.selectAt<BALL_TIMING.select)return;
       a.selectKey=null;
-      a.readyAt=now+400;
+      a.readyAt=now+BALL_TIMING.afterSelect;
       return;
     }
     const greenLimited=a.limited&&item.key===a.greenKey;
     // Повторная проверка имени перед любым расходом в ограниченном режиме.
     if(a.limited&&(screen.greenSelected!==greenLimited||(item.key===BALL_GREEN_KEY)!==greenLimited)){
-      ballStop('Остановлено: название выбранного шара не совпадает с планом');return;
+      ballStatus('Ожидаю обновление названия выбранного шара');return;
     }
     const batch=ballBatch(screen,item.target-item.done,greenLimited);
     if(!batch){
@@ -3601,7 +3608,7 @@
       ballTrace('error',{name:String(error.name||''),message:String(error.message||error),stack:String(error.stack||'').slice(0,700)});
       ballStop('Остановлено: '+String(error.message||error));
     }
-  },450);
+  },BALL_TIMING.poll);
 
   // ===== АВТОСБОР СЛУХОВ =====
 
